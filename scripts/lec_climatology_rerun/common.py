@@ -58,8 +58,14 @@ STATES = (
     "PENDING", "DOWNLOAD_QUEUED", "DOWNLOADING", "DOWNLOADED",
     "COMPUTE_QUEUED", "COMPUTING", "VALIDATING", "COMPLETE",
     "FAILED_RETRYABLE", "FAILED_FINAL",
+    # Catalogue mode only: frozen in the population but never scheduled
+    # (e.g. tracks whose moving box crosses the antimeridian). Not a failure.
+    "DEFERRED",
 )
 ACTIVE_STATES = {"DOWNLOAD_QUEUED", "DOWNLOADING", "COMPUTE_QUEUED", "COMPUTING", "VALIDATING"}
+# States that end a cyclone's scheduling, successfully or not.
+TERMINAL_STATES = ("COMPLETE", "FAILED_FINAL", "DEFERRED")
+RUN_MODES = ("article", "catalogue")
 
 
 def utc_now() -> str:
@@ -110,6 +116,15 @@ class RunConfig:
     time_resolution_hours: int = 3
     cleanup_era5_after_complete: bool = True
     poll_seconds: int = 5
+    # "article": frozen article population and lifecycle windows (default,
+    # unchanged). "catalogue": south-atlantic-cyclone-catalogue population;
+    # per-timestep LEC only, no lifecycle windows (aggregation is downstream).
+    mode: str = "article"
+    status_interval_seconds: int = 1800
+
+    @property
+    def is_catalogue(self) -> bool:
+        return self.mode == "catalogue"
 
     @property
     def root(self) -> Path:
@@ -238,6 +253,16 @@ class StateDB:
             );
             """
         )
+        # Additive columns (catalogue mode). Defaults keep article-mode rows
+        # and the article scheduler order unchanged: every row has priority 0.
+        existing = {row[1] for row in self.conn.execute("PRAGMA table_info(cyclones)")}
+        for name, ddl in (
+            ("priority", "INTEGER NOT NULL DEFAULT 0"),
+            ("role", "TEXT NOT NULL DEFAULT 'population'"),
+            ("reused_from", "TEXT"),
+        ):
+            if name not in existing:
+                self.conn.execute(f"ALTER TABLE cyclones ADD COLUMN {name} {ddl}")
         self.conn.commit()
 
     def close(self) -> None:
@@ -257,15 +282,19 @@ class StateDB:
     def add_cyclones(self, rows: Iterable[dict[str, Any]], pilot_ids: set[str]) -> None:
         now = utc_now()
         self.conn.executemany(
-            """INSERT INTO cyclones(track_id,state,is_pilot,n_timesteps,lifecycle_hours,updated_at)
-               VALUES(?,?,?,?,?,?)
+            """INSERT INTO cyclones(track_id,state,is_pilot,n_timesteps,lifecycle_hours,updated_at,
+                                    priority,role)
+               VALUES(?,?,?,?,?,?,?,?)
                ON CONFLICT(track_id) DO UPDATE SET
                  is_pilot=excluded.is_pilot,
                  n_timesteps=excluded.n_timesteps,
-                 lifecycle_hours=excluded.lifecycle_hours""",
+                 lifecycle_hours=excluded.lifecycle_hours,
+                 priority=excluded.priority,
+                 role=excluded.role""",
             [
                 (str(r["track_id"]), "PENDING", int(str(r["track_id"]) in pilot_ids),
-                 int(r["n_timesteps"]), float(r["lifecycle_hours"]), now)
+                 int(r["n_timesteps"]), float(r["lifecycle_hours"]), now,
+                 int(r.get("priority", 0)), str(r.get("role", "population")))
                 for r in rows
             ],
         )
@@ -421,7 +450,14 @@ def validate_lec_output(
     track_id: str,
     expected_times: list[str],
     expected_periods: Path | None = None,
+    require_periods: bool = True,
 ) -> dict[str, Any]:
+    """Validate one toolkit result directory.
+
+    ``require_periods=False`` (catalogue mode) runs every check except those on
+    ``periods.csv``: the catalogue run computes the per-timestep LEC only and
+    leaves phase aggregation to a later, separate step.
+    """
     import numpy as np
     import pandas as pd
 
@@ -429,7 +465,7 @@ def validate_lec_output(
     periods = result_dir / "periods.csv"
     vertical = result_dir / "results_vertical_levels"
     trackfile = result_dir / f"{track_id}_ERA5_track_trackfile"
-    for path in (main, periods, trackfile):
+    for path in (main, periods, trackfile) if require_periods else (main, trackfile):
         if not path.is_file() or path.stat().st_size == 0:
             raise ValueError(f"required output missing: {path.name}")
     if not vertical.is_dir():
@@ -456,24 +492,8 @@ def validate_lec_output(
     track_times = pd.DatetimeIndex(parsed_track)
     if track_times.isna().any() or not track_times.equals(expected):
         raise ValueError("timestamp mismatch in toolkit output track")
-    if expected_periods is not None and sha256_file(periods) != sha256_file(expected_periods):
-        raise ValueError("periods.csv differs from the frozen article lifecycle windows")
-    period_frame = pd.read_csv(periods, index_col=0)
-    if not {"start", "end"}.issubset(period_frame.columns):
-        raise ValueError("periods.csv lacks start/end columns")
-    canonical = {"incipient", "intensification", "mature", "decay"}
-    observed = {
-        phase for label in period_frame.index.astype(str).str.lower()
-        for phase in canonical if label.startswith(phase)
-    }
-    if observed != canonical:
-        raise ValueError(f"periods.csv lacks canonical phases: {sorted(canonical - observed)}")
-    for _, period in period_frame.iterrows():
-        start, end = pd.to_datetime(period["start"]), pd.to_datetime(period["end"])
-        if start > end:
-            raise ValueError("periods.csv contains a reversed interval")
-        if not ((expected >= start) & (expected <= end)).any():
-            raise ValueError("periods.csv interval does not overlap an expected timestamp")
+    if require_periods:
+        _validate_periods(periods, expected, expected_periods)
     vertical_shapes: dict[str, tuple[int, int]] = {}
     for stem in sorted(REQUIRED_VERTICAL_TERMS):
         path = _find_vertical_file(vertical, stem)
@@ -505,6 +525,42 @@ def validate_lec_output(
         "vertical_shapes": vertical_shapes,
         "bytes": sum(p.stat().st_size for p in result_dir.rglob("*") if p.is_file()),
     }
+
+
+def _validate_periods(periods: Path, expected, expected_periods: Path | None) -> None:
+    import pandas as pd
+
+    if expected_periods is not None and sha256_file(periods) != sha256_file(expected_periods):
+        raise ValueError("periods.csv differs from the frozen article lifecycle windows")
+    period_frame = pd.read_csv(periods, index_col=0)
+    if not {"start", "end"}.issubset(period_frame.columns):
+        raise ValueError("periods.csv lacks start/end columns")
+    canonical = {"incipient", "intensification", "mature", "decay"}
+    observed = {
+        phase for label in period_frame.index.astype(str).str.lower()
+        for phase in canonical if label.startswith(phase)
+    }
+    if observed != canonical:
+        raise ValueError(f"periods.csv lacks canonical phases: {sorted(canonical - observed)}")
+    for _, period in period_frame.iterrows():
+        start, end = pd.to_datetime(period["start"]), pd.to_datetime(period["end"])
+        if start > end:
+            raise ValueError("periods.csv contains a reversed interval")
+        if not ((expected >= start) & (expected <= end)).any():
+            raise ValueError("periods.csv interval does not overlap an expected timestamp")
+
+
+def validate_run_output(config: RunConfig, track_id: str, result_dir: Path | None = None) -> dict[str, Any]:
+    """Mode-aware validation of one cyclone's result directory.
+
+    Article mode: exactly the historical call (frozen lifecycle windows).
+    Catalogue mode: all checks except those on ``periods.csv``.
+    """
+    result_dir = result_dir or config.results_dir / f"{track_id}_ERA5_track"
+    times = read_track_times(config.tracks_dir / f"track_{track_id}.txt")
+    if config.is_catalogue:
+        return validate_lec_output(result_dir, track_id, times, None, require_periods=False)
+    return validate_lec_output(result_dir, track_id, times, config.phase_windows_dir / f"{track_id}.csv")
 
 
 def read_track_times(track_path: Path) -> list[str]:

@@ -9,7 +9,7 @@ import math
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Allow running this file directly, not only as `python -m`.
@@ -41,6 +41,72 @@ def progress_records(config: RunConfig, stage: str) -> list[dict]:
         except Exception:
             pass
     return records
+
+
+TIER_LABELS = {
+    0: "reuse checks",
+    1: "1 ARG/LA-PLATA/SE-BR",
+    2: "2 other regions",
+    3: "3 no region",
+    9: "9 deferred",
+}
+
+
+def median(values: list[float]) -> float | None:
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2] if ordered else None
+
+
+def tier_lines(
+    rows: list,
+    now: datetime,
+    download_step: float | None,
+    compute_step: float | None,
+    download_workers: int,
+    compute_workers: int,
+) -> list[str]:
+    """Per-tier counts and the projected end of each tier (catalogue mode).
+
+    Tiers run in order, so a tier ends when every remaining time step of it
+    and of the earlier tiers is done. The slower of the two overlapping
+    stages bounds the rate. Calendar dates assume continuous operation.
+    """
+    per_step = None
+    if download_step is not None and compute_step is not None:
+        per_step = max(download_step / download_workers, compute_step / compute_workers)
+    lines = [
+        "",
+        "TIERS (catalogue mode; projected end assumes continuous operation)",
+        "  tier                  total  COMPLETE  active  failed  pending  deferred  ETA",
+    ]
+    cumulative_steps = 0
+    for tier in sorted({int(row["priority"]) for row in rows}):
+        members = [row for row in rows if int(row["priority"]) == tier]
+        states = [row["state"] for row in members]
+        complete = states.count("COMPLETE")
+        failed = sum(state.startswith("FAILED") for state in states)
+        deferred = states.count("DEFERRED")
+        pending = states.count("PENDING")
+        active = len(states) - complete - failed - deferred - pending
+        remaining = sum(
+            int(row["n_timesteps"]) for row in members
+            if row["state"] not in ("COMPLETE", "FAILED_FINAL", "DEFERRED")
+        )
+        cumulative_steps += remaining
+        if tier == 9:
+            eta = "not scheduled"
+        elif remaining == 0:
+            eta = "done"
+        elif per_step is None:
+            eta = "n/a (no measured cyclone yet)"
+        else:
+            seconds = cumulative_steps * per_step
+            eta = f"{duration(seconds)} -> {(now + timedelta(seconds=seconds)):%Y-%m-%d %H:%M} UTC"
+        lines.append(
+            f"  {TIER_LABELS.get(tier, str(tier)):20s} {len(members):6d} {complete:9d} {active:7d} "
+            f"{failed:7d} {pending:8d} {deferred:9d}  {eta}"
+        )
+    return lines
 
 
 def snapshot(config: RunConfig) -> str:
@@ -88,7 +154,7 @@ def snapshot(config: RunConfig) -> str:
         for row in completed_rows
         if int(row["n_timesteps"]) > 0 and row["compute_seconds"] is not None
     )
-    remaining_steps = sum(int(row["n_timesteps"]) for row in rows if row["state"] not in ("COMPLETE", "FAILED_FINAL"))
+    remaining_steps = sum(int(row["n_timesteps"]) for row in rows if row["state"] not in ("COMPLETE", "FAILED_FINAL", "DEFERRED"))
     usable_keys = sum(
         row["last_status"] not in ("licence_required", "authentication_failed")
         and float(row["cooldown_until"]) <= now_epoch
@@ -140,7 +206,7 @@ def snapshot(config: RunConfig) -> str:
     all_rate = complete / (active_seconds / 3600) if active_seconds > 0 else 0
 
     output = [
-        f"Corrected LEC climatology | {now.isoformat(timespec='seconds')}",
+        f"Corrected LEC {'catalogue' if config.is_catalogue else 'climatology'} | {now.isoformat(timespec='seconds')}",
         "=" * 78,
         f"TOTAL {total} | COMPLETE {complete} | COMPUTING {counts.get('COMPUTING', 0)} | "
         f"DOWNLOADING {counts.get('DOWNLOADING', 0)} | QUEUED {counts.get('DOWNLOAD_QUEUED', 0) + counts.get('COMPUTE_QUEUED', 0)} | "
@@ -166,6 +232,27 @@ def snapshot(config: RunConfig) -> str:
         "FAILURES",
         f"  retryable: {failed_retry} | final: {failed_final}",
     ]
+    if config.is_catalogue:
+        measured = [row for row in completed_rows if row["download_seconds"] is not None]
+        gb_each = [int(row["bytes_downloaded"]) / 1024**3 for row in rows if int(row["bytes_downloaded"] or 0) > 0]
+        download_median = median([float(row["download_seconds"]) for row in measured])
+        compute_median = median([
+            float(row["compute_seconds"]) for row in completed_rows if row["compute_seconds"] is not None
+        ])
+        reused = sum(1 for row in rows if row["reused_from"])
+        output[3:3] = [
+            f"GB DOWNLOADED SO FAR: {bytes_downloaded / 1024**3:.1f} GiB validated ERA5 "
+            f"({len(gb_each)} cyclones; median {median(gb_each) or 0:.2f} GiB per cyclone) | "
+            f"reused from the corrected run: {reused} | deferred: {counts.get('DEFERRED', 0)}",
+            f"MEDIAN PER CYCLONE: download {duration(download_median)} | compute {duration(compute_median)} "
+            f"(over {len(measured)} measured)",
+        ]
+        output.extend(tier_lines(
+            rows, now,
+            download_per_step[len(download_per_step) // 2] if download_per_step else None,
+            compute_per_step[len(compute_per_step) // 2] if compute_per_step else None,
+            download_workers, compute_workers,
+        ))
     failures = list(conn.execute(
         "SELECT track_id,state,last_error FROM cyclones WHERE state LIKE 'FAILED%' ORDER BY updated_at DESC LIMIT 5"
     ))

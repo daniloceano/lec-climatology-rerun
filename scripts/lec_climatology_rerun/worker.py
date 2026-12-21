@@ -27,8 +27,8 @@ from scripts.lec_climatology_rerun.common import (
     read_track_times,
     safe_error,
     utc_now,
-    validate_lec_output,
     validate_netcdf,
+    validate_run_output,
 )
 
 
@@ -155,12 +155,7 @@ def compute_one(config: RunConfig, track_id: str) -> int:
     expected_times = read_track_times(track)
     if result.exists():
         try:
-            info = validate_lec_output(
-                result,
-                track_id,
-                expected_times,
-                config.phase_windows_dir / f"{track_id}.csv",
-            )
+            info = validate_run_output(config, track_id, result)
             atomic_json(progress, {"status": "complete", **info, "updated_at": utc_now()})
             return 0
         except Exception:
@@ -208,24 +203,28 @@ def compute_one(config: RunConfig, track_id: str) -> int:
             "updated_at": utc_now(),
         })
         return 75
-    # The scientific target is the same population and phase aggregation used
-    # by the article. Freeze those independently archived phase windows rather
-    # than silently reclassifying lifecycles with a newer CycloPhaser release.
+    # Article mode: the scientific target is the same population and phase
+    # aggregation used by the article. Freeze those independently archived
+    # phase windows rather than silently reclassifying lifecycles with a newer
+    # CycloPhaser release. Catalogue mode: no lifecycle windows are attached;
+    # the toolkit runs without -p, so it neither calls CycloPhaser nor writes
+    # periods.csv, and the per-timestep terms are untouched by phases.
     frozen_periods = config.phase_windows_dir / f"{track_id}.csv"
-    if not frozen_periods.is_file():
+    if not config.is_catalogue and not frozen_periods.is_file():
         atomic_json(progress, {
             "status": "failed", "category": "PHASE_WINDOWS", "retryable": False,
             "error": "frozen article lifecycle windows are missing",
             "updated_at": utc_now(),
         })
         return 65
-    shutil.copyfile(frozen_periods, toolkit_result / "periods.csv")
+    if not config.is_catalogue:
+        shutil.copyfile(frozen_periods, toolkit_result / "periods.csv")
     temp_result = config.results_dir / f".{track_id}_ERA5_track.part"
     if temp_result.exists():
         shutil.rmtree(temp_result)
     toolkit_result.replace(temp_result)
     try:
-        info = validate_lec_output(temp_result, track_id, expected_times, frozen_periods)
+        info = validate_run_output(config, track_id, temp_result)
     except Exception as exc:
         quarantine = config.root / "invalid_outputs" / f"{track_id}_{int(time.time())}"
         quarantine.parent.mkdir(parents=True, exist_ok=True)

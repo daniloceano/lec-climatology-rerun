@@ -21,6 +21,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from scripts.lec_climatology_rerun.common import (
     ACTIVE_STATES,
+    TERMINAL_STATES,
     RunConfig,
     StateDB,
     git_output,
@@ -29,8 +30,8 @@ from scripts.lec_climatology_rerun.common import (
     read_track_times,
     safe_error,
     utc_now,
-    validate_lec_output,
     validate_netcdf,
+    validate_run_output,
 )
 
 
@@ -99,9 +100,7 @@ def recover(config: RunConfig, db: StateDB) -> None:
         result = config.results_dir / f"{track_id}_ERA5_track"
         data = config.downloads_dir / f"{track_id}_ERA5.nc"
         try:
-            validate_lec_output(
-                result, track_id, times, config.phase_windows_dir / f"{track_id}.csv"
-            )
+            validate_run_output(config, track_id, result)
             db.transition(track_id, "COMPLETE", completed_at=utc_now())
             continue
         except Exception:
@@ -147,6 +146,21 @@ def eligible_clause(mode: str) -> tuple[str, tuple[Any, ...]]:
     return ("is_pilot=1", ()) if mode == "pilot" else ("1=1", ())
 
 
+# Scheduling order. Article mode: every row has priority 0, so this is the
+# historical shortest-lifecycle-first order. Catalogue mode: tier, then length.
+SCHEDULE_ORDER = "ORDER BY priority, lifecycle_hours"
+
+
+def write_status(config: RunConfig) -> None:
+    """Write the monitor snapshot to logs/status.txt (atomic; never fatal)."""
+    from scripts.lec_climatology_rerun.monitor import snapshot
+
+    target = config.logs_dir / "status.txt"
+    temp = target.with_suffix(".txt.part")
+    temp.write_text(snapshot(config) + "\n")
+    temp.replace(target)
+
+
 def run(config: RunConfig, mode: str) -> int:
     provision_toolkit(config)
     if mode == "production" and not config.production_gate.exists():
@@ -175,6 +189,7 @@ def run(config: RunConfig, mode: str) -> int:
     download_window: list[str] = []
     key_cursor = 0
     last_tick = time.monotonic()
+    last_status = 0.0
     clause, params = eligible_clause(mode)
     try:
         while True:
@@ -183,6 +198,12 @@ def run(config: RunConfig, mode: str) -> int:
             last_tick = now_mono
             if config.stop_file.exists():
                 stop_requested = True
+            if config.is_catalogue and now_mono - last_status >= config.status_interval_seconds:
+                last_status = now_mono
+                try:
+                    write_status(config)
+                except Exception as exc:  # monitoring must never stop the run
+                    db.event("scheduler", "STATUS_WRITE_FAILED", safe_error(exc))
 
             # Collect downloads.
             for future in list(downloads):
@@ -262,13 +283,7 @@ def run(config: RunConfig, mode: str) -> int:
                 if rc == 0:
                     try:
                         db.transition(track_id, "VALIDATING")
-                        times = read_track_times(config.tracks_dir / f"track_{track_id}.txt")
-                        validate_lec_output(
-                            config.results_dir / f"{track_id}_ERA5_track",
-                            track_id,
-                            times,
-                            config.phase_windows_dir / f"{track_id}.csv",
-                        )
+                        validate_run_output(config, track_id)
                         db.transition(
                             track_id, "COMPLETE", completed_at=utc_now(),
                             compute_seconds=time.monotonic() - started, last_error=None,
@@ -304,7 +319,7 @@ def run(config: RunConfig, mode: str) -> int:
                 # Feed compute independently from downloads.
                 slots = config.max_compute_workers - len(computes)
                 if slots > 0:
-                    for row in db.rows(f"{clause} AND state='DOWNLOADED' ORDER BY lifecycle_hours LIMIT ?", (*params, slots)):
+                    for row in db.rows(f"{clause} AND state='DOWNLOADED' {SCHEDULE_ORDER} LIMIT ?", (*params, slots)):
                         track_id = row["track_id"]
                         db.transition(
                             track_id, "COMPUTE_QUEUED",
@@ -317,7 +332,7 @@ def run(config: RunConfig, mode: str) -> int:
                 buffered = len(db.rows(f"{clause} AND state IN ('DOWNLOADED','COMPUTE_QUEUED','COMPUTING','VALIDATING')", params))
                 slots = min(current_download_limit - len(downloads), config.backpressure_downloaded - buffered)
                 if slots > 0:
-                    candidates = db.rows(f"{clause} AND state='PENDING' ORDER BY lifecycle_hours LIMIT ?", (*params, slots))
+                    candidates = db.rows(f"{clause} AND state='PENDING' {SCHEDULE_ORDER} LIMIT ?", (*params, slots))
                     for row in candidates:
                         busy_keys = {value[1] for value in downloads.values()}
                         chosen = choose_key(db, keys, key_cursor, busy_keys)
@@ -335,7 +350,8 @@ def run(config: RunConfig, mode: str) -> int:
                         )
 
             active = len(downloads) + len(computes)
-            remaining = db.rows(f"{clause} AND state NOT IN ('COMPLETE','FAILED_FINAL')", params)
+            terminal = ",".join(f"'{state}'" for state in TERMINAL_STATES)
+            remaining = db.rows(f"{clause} AND state NOT IN ({terminal})", params)
             if stop_requested and active == 0:
                 db.event("scheduler", "GRACEFUL_STOP", f"mode={mode}")
                 return 0
@@ -381,7 +397,8 @@ def main() -> int:
         return 0
     if args.command == "retry-failures":
         db = StateDB(config.db)
-        for row in db.rows("state IN ('FAILED_RETRYABLE','FAILED_FINAL')"):
+        # TOO_SHORT tracks (catalogue mode) cannot be computed; never requeue them.
+        for row in db.rows("state IN ('FAILED_RETRYABLE','FAILED_FINAL') AND COALESCE(last_error,'')<>'TOO_SHORT'"):
             db.transition(row["track_id"], "PENDING", error="manually requeued", next_retry_at=0)
         db.close()
         print("failures requeued")

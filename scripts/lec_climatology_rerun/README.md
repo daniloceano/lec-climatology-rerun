@@ -241,3 +241,62 @@ PCA, k-means, Energy Patterns and publication figures remain outside this
 repository. Review corrected products before triggering those downstream
 analyses, and publish corrected artifacts as a separately versioned dataset
 rather than overwriting the legacy dataset in place.
+
+## Catalogue mode (cyclone monitor front CM-06)
+
+A second, additive mode runs the same corrected LEC (same pinned toolkit
+commit, box, levels, flags, ERA5 product and 3-hour step) for every cyclone of
+`daniloceano/south-atlantic-cyclone-catalogue`. The article mode above is
+unchanged: its run roots have no `mode` key in `config.json`, every row has
+`priority = 0`, and the scheduler order is still shortest lifecycle first.
+
+What differs in catalogue mode (`"mode": "catalogue"` in `config.json`):
+
+- **Population and tracks** — `prepare_catalogue.py` freezes every `track_id`
+  of `catalogue_cyclones.parquet` and writes track files from
+  `catalogue_points.parquet` exactly like the article mode (exact 3-hour UTC
+  times, no rounding; `time;Lat;Lon`; 6 decimals; longitude as stored).
+  Fewer than two points: `FAILED_FINAL` with reason `TOO_SHORT`.
+- **Priority tiers** — column `priority`: 1 = genesis in ARG, LA-PLATA,
+  SE-BR; 2 = other genesis regions; 3 = no genesis region; 9 = deferred. The
+  scheduler picks `ORDER BY priority, lifecycle_hours`.
+- **Antimeridian** — the toolkit's moving framework selects the 15 x 15 box
+  with a plain longitude slice and does not support wrapped domains. Tracks
+  whose box crosses +/-180 at any step (every antimeridian-crossing track
+  included) are `DEFERRED` (tier 9, reason `DEFERRED_ANTIMERIDIAN`) and never
+  scheduled.
+- **No lifecycle windows** — the LEC is computed per time step for the whole
+  track; phase aggregation is a later, separate step. The toolkit runs without
+  `-p`, so it neither calls CycloPhaser nor writes `periods.csv`, and the
+  per-timestep terms do not depend on phases. Validation = every article-mode
+  check except those on `periods.csv`.
+- **Reuse (criterion L2)** — a catalogue track `matched` in
+  `old_to_new_ids.csv` whose old id is `COMPLETE` in the validated corrected
+  run is reused only if its track file is byte-identical to the old run's and
+  the configurations are identical except paths, population and worker counts.
+  Old outputs are copied (never moved or linked) under the new id, contents
+  unchanged, validated, and recorded in `reuse.csv`, `reuse_files.csv` (old
+  sha256) and the `reused_from` column. Two reused cyclones are also
+  recomputed from scratch as pilots `reusecheck-<id>`;
+  `compare_reuse_checks.py` compares them term by term.
+- **Workers** — `preflight_keys.py --set-workers`: download ceiling =
+  authorised accounts - 3, initial downloads = min(16, ceiling), compute 8,
+  backpressure = 2 x ceiling.
+- **Monitor** — per-tier counts and projected end, total GB downloaded and
+  median download/compute time per cyclone. The scheduler also writes the
+  snapshot to `<run root>/logs/status.txt` every 30 minutes.
+
+```bash
+RUN=/p1-swell/danilocs/lec_catalogue_v1
+python -m scripts.lec_climatology_rerun.prepare_catalogue --run-root "$RUN" \
+  --catalogue-repo /home/danilocs/south-atlantic-cyclone-catalogue \
+  --old-run-root /p1-swell/danilocs/lec_climatology_corrected_v2
+python -m scripts.lec_climatology_rerun.pipeline provision --run-root "$RUN"
+python -m scripts.lec_climatology_rerun.preflight_keys --run-root "$RUN" --set-workers
+python -m scripts.lec_climatology_rerun.pipeline pilot --run-root "$RUN"
+python -m scripts.lec_climatology_rerun.compare_reuse_checks --run-root "$RUN"
+python -m scripts.lec_climatology_rerun.pipeline approve-production --run-root "$RUN"
+```
+
+Production then starts exactly as in "Persistent operations", with this run
+root and the `tmux` session `lec-catalogue`.
