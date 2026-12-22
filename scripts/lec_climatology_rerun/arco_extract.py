@@ -36,6 +36,12 @@ from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# One BLAS thread per process, set before numpy is imported (and inherited by
+# the toolkit). Many processes run at once and OpenBLAS would open 64 threads in
+# each, which exceeds the server's per-user task limit and crashes the import.
+for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_name, "1")
+
 import numpy as np
 import pandas as pd
 
