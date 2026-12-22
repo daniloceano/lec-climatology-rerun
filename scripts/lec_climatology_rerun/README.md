@@ -300,3 +300,31 @@ python -m scripts.lec_climatology_rerun.pipeline approve-production --run-root "
 
 Production then starts exactly as in "Persistent operations", with this run
 root and the `tmux` session `lec-catalogue`.
+
+### Two ERA5 routes (CM-06 mandate 02)
+
+The CDS queue sets the pace of a CDS-only run, so catalogue mode has a second
+source: Google's public ARCO-ERA5 copy (0.25 degrees, hourly, 37 levels, no
+key). Configuration, box and grid are the same in both routes.
+
+- **`arco_extract.py run`** walks the 3-hourly times forward from 1979 and
+  reads each time once for every cyclone alive then. Only the Blosc blocks
+  holding the needed latitudes are requested; the values are those of the full
+  chunk. Resumable (`arco/state.json`), stopped with `arco_extract.py stop`,
+  buffer limit 200 GB. It never writes the database. Needs `numcodecs`.
+- **The scheduler** gives the CDS the newest genesis first, so the routes meet
+  once, and takes finished ARCO files from `ready/`.
+- **Ownership:** `claims/<id>`, created atomically, holds the route of each
+  cyclone, so none is fetched or computed twice. An invalid ARCO file is set
+  aside and its cyclone goes to the CDS.
+- **Provenance:** columns `source` (`cds`, `arco`, `reused`) and `levels`
+  (`37`, `13`), `provenance/<id>.json`, and `arco/times.jsonl` (ETag of every
+  chunk). Registry entry `era5_arco_0p25_37lev` in the catalogue.
+- **Level set of the CDS route:** `cds_levels` in `config.json` (`37` or `13`).
+  `levels_queue_test.py` measures the queue with both.
+- **Equivalence:** `compare_arco.py fields` and `compare_arco.py terms`.
+
+```bash
+# tmux session lec-arco
+python scripts/lec_climatology_rerun/arco_extract.py run --run-root "$RUN" --connections 64
+```
