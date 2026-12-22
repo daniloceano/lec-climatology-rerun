@@ -480,8 +480,9 @@ def run(config: RunConfig, connections: int, ahead: int, limit_times: int | None
 
     state = json.loads(state_file.read_text()) if state_file.exists() else {}
     resume = pd.Timestamp(state["next_time"]) if state else None
-    states = database_states(config)
+    # Notes first, states second: a note taken in between shows as DOWNLOADED.
     ready = {p.stem for p in config.ready_dir.glob("*.json")} if config.ready_dir.exists() else set()
+    states = database_states(config)
     mine = {p.name for p in config.claims_dir.iterdir() if claim_owner(config, p.name) == OWNER} \
         if config.claims_dir.exists() else set()
     wanted = [t for t, s in states.items() if s == "PENDING" and t not in ready]
