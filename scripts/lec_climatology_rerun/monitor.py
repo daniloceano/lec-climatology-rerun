@@ -109,6 +109,55 @@ def tier_lines(
     return lines
 
 
+def routes_end(rows: list, next_time: datetime, seconds_per_time: float, cds_per_hour: float) -> float:
+    """Seconds until the forward (ARCO) and backward (CDS) routes meet.
+
+    The CDS takes the newest pending cyclones; the walk still has to reach the
+    genesis of the newest cyclone the CDS has not taken by then.
+    """
+    pending = sorted(datetime.fromisoformat(r["genesis"]) for r in rows
+                     if r["state"] == "PENDING" and r["genesis"])
+    pending = [when for when in pending if when >= next_time]
+    walk = [(when - next_time).total_seconds() / 10800 * seconds_per_time for when in pending]
+    while walk and cds_per_hour > 0 and (len(pending) - len(walk) + 1) / cds_per_hour * 3600 < walk[-1]:
+        walk.pop()
+    return walk[-1] if walk else 0.0
+
+
+def route_lines(config: RunConfig, rows: list, now: datetime, compute_median: float | None) -> list[str]:
+    """Rates of both ERA5 routes and the projected end (catalogue mode)."""
+    def hours_ago(row) -> float:
+        return (now - datetime.fromisoformat(row["completed_at"])).total_seconds() / 3600
+
+    complete = [r for r in rows if r["state"] == "COMPLETE" and r["completed_at"]]
+    lines = ["", "ERA5 ROUTES", "  route     complete  downloaded/computing  last 1 h  last 6 h"]
+    rate = {}
+    for source in ("cds", "arco", "reused"):
+        mine = [r for r in rows if r["source"] == source]
+        done = [r for r in complete if r["source"] == source]
+        h1, h6 = (sum(hours_ago(r) <= h for r in done) for h in (1, 6))
+        rate[source] = h6 / 6
+        waiting = sum(r["state"] in ("DOWNLOADED", "COMPUTE_QUEUED", "COMPUTING", "VALIDATING") for r in mine)
+        lines.append(f"  {source:8s} {sum(r['state'] == 'COMPLETE' for r in mine):9d} {waiting:21d} {h1:9d} {h6:9d}")
+    lines.append(f"  CDS level set for new requests: {config.cds_levels}")
+    try:
+        walk = json.loads((config.root / "arco" / "progress.json").read_text())
+    except FileNotFoundError:
+        return lines + ["  ARCO walk: not started"]
+    lines.append(f"  ARCO walk at {walk['last_time']}: {walk['times_done']} times done, {walk['times_left']} left, "
+                 f"{walk['seconds_per_time']} s/time, {walk['MB_s']} MB/s, buffer {walk['buffer_GB']} GB "
+                 f"(updated {walk['updated_at']})")
+    seconds = routes_end(rows, datetime.fromisoformat(walk["last_time"]), walk["seconds_per_time"], rate["cds"])
+    left = sum(r["state"] not in ("COMPLETE", "FAILED_FINAL", "DEFERRED") for r in rows)
+    compute = left * (compute_median or 0) / max(1, config.max_compute_workers)
+    end = max(seconds, compute)
+    lines.append(f"  PROJECTED END, both routes: {duration(end, active=False)} -> "
+                 f"{(now + timedelta(seconds=end)):%Y-%m-%d %H:%M} UTC "
+                 f"(download {duration(seconds, active=False)}, compute {duration(compute, active=False)}; "
+                 "continuous operation)")
+    return lines
+
+
 def snapshot(config: RunConfig) -> str:
     conn = sqlite3.connect(f"file:{config.db}?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -247,12 +296,19 @@ def snapshot(config: RunConfig) -> str:
             f"MEDIAN PER CYCLONE: download {duration(download_median)} | compute {duration(compute_median)} "
             f"(over {len(measured)} measured)",
         ]
-        output.extend(tier_lines(
-            rows, now,
-            download_per_step[len(download_per_step) // 2] if download_per_step else None,
-            compute_per_step[len(compute_per_step) // 2] if compute_per_step else None,
-            download_workers, compute_workers,
-        ))
+        routes = (config.root / "arco" / "progress.json").exists()
+        if routes:
+            # The one-route estimates below assume CDS downloads only.
+            output = [line for line in output if "estimated remaining ACTIVE" not in line
+                      and "robust uncertainty" not in line and "ETA stage capacity" not in line]
+            output.extend(route_lines(config, rows, now, compute_median))
+        else:
+            output.extend(tier_lines(
+                rows, now,
+                download_per_step[len(download_per_step) // 2] if download_per_step else None,
+                compute_per_step[len(compute_per_step) // 2] if compute_per_step else None,
+                download_workers, compute_workers,
+            ))
     failures = list(conn.execute(
         "SELECT track_id,state,last_error FROM cyclones WHERE state LIKE 'FAILED%' ORDER BY updated_at DESC LIMIT 5"
     ))

@@ -24,11 +24,14 @@ from scripts.lec_climatology_rerun.common import (
     TERMINAL_STATES,
     RunConfig,
     StateDB,
+    claim_owner,
     git_output,
     isolated_cds_home,
     load_keys,
     read_track_times,
+    release_claim,
     safe_error,
+    try_claim,
     utc_now,
     validate_netcdf,
     validate_run_output,
@@ -92,6 +95,71 @@ def read_progress(config: RunConfig, stage: str, track_id: str) -> dict[str, Any
         return {"status": "failed", "retryable": True, "category": "NO_PROGRESS", "error": "worker progress record missing"}
 
 
+def back_to_pending(config: RunConfig, db: StateDB, track_id: str) -> None:
+    """Queue a cyclone whose ERA5 file is gone or invalid.
+
+    The ARCO walk only goes forward, so a file it already delivered cannot be
+    asked from it again: its claim is released and the CDS route takes over.
+    """
+    if claim_owner(config, track_id) == "arco":
+        release_claim(config, track_id)
+    db.transition(track_id, "PENDING")
+
+
+def prepare_routes(config: RunConfig, db: StateDB) -> None:
+    """Fill the genesis time and the source/levels of earlier results (once)."""
+    import pandas as pd
+
+    manifest = pd.read_csv(config.manifest, dtype={"track_id": str}, usecols=["track_id", "start"])
+    db.conn.executemany("UPDATE cyclones SET genesis=? WHERE track_id=? AND genesis IS NULL",
+                        [(str(pd.Timestamp(start)), track_id) for track_id, start in manifest.itertuples(index=False)])
+    db.conn.execute("""UPDATE cyclones SET levels='37',
+                       source=CASE WHEN reused_from IS NULL THEN 'cds' ELSE 'reused' END
+                       WHERE state='COMPLETE' AND source IS NULL""")
+    db.conn.commit()
+
+
+def collect_ready(config: RunConfig, db: StateDB) -> int:
+    """Take over ERA5 files finished outside the scheduler (ARCO, queue test).
+
+    The hand-over note is kept as ``provenance/<id>.json``. An invalid file is
+    set aside and the cyclone returns to the CDS route.
+    """
+    taken = 0
+    archive = config.root / "provenance"
+    for note in sorted(config.ready_dir.glob("*.json")) if config.ready_dir.exists() else []:
+        track_id = note.stem
+        found = db.rows("track_id=?", (track_id,))
+        if found and found[0]["state"] == "PENDING":
+            data = config.downloads_dir / f"{track_id}_ERA5.nc"
+            try:
+                payload = json.loads(note.read_text())
+                info = validate_netcdf(
+                    data, read_track_times(config.tracks_dir / f"track_{track_id}.txt"), (payload["levels"],))
+                db.transition(track_id, "DOWNLOADED", downloaded_at=utc_now(), bytes_downloaded=info["bytes"],
+                              source=payload["source"], levels=info["levels"], key_id=payload.get("key_id"),
+                              download_seconds=payload.get("seconds"))
+                taken += 1
+            except Exception as exc:
+                db.event("download", "READY_FILE_REFUSED", safe_error(exc), track_id)
+                if data.exists():
+                    quarantine = config.root / "invalid_outputs"
+                    quarantine.mkdir(exist_ok=True)
+                    data.replace(quarantine / f"{track_id}_ERA5_{int(time.time())}.nc")
+                release_claim(config, track_id)
+        archive.mkdir(exist_ok=True)
+        note.replace(archive / note.name)
+    return taken
+
+
+def reserved_keys(config: RunConfig) -> set[str]:
+    """Keys in use by the CDS queue test while it runs."""
+    try:
+        return set(json.loads(config.reserved_keys_file.read_text()))
+    except FileNotFoundError:
+        return set()
+
+
 def recover(config: RunConfig, db: StateDB) -> None:
     """Resolve interrupted states from validated artifacts, never directory existence."""
     for row in db.rows("state IN (%s)" % ",".join("?" for _ in ACTIVE_STATES), tuple(ACTIVE_STATES)):
@@ -106,11 +174,11 @@ def recover(config: RunConfig, db: StateDB) -> None:
         except Exception:
             pass
         try:
-            info = validate_netcdf(data, times)
-            db.transition(track_id, "DOWNLOADED", bytes_downloaded=info["bytes"])
+            info = validate_netcdf(data, times, config.accepted_level_sets)
+            db.transition(track_id, "DOWNLOADED", bytes_downloaded=info["bytes"], levels=info["levels"])
         except Exception:
             data.with_suffix(".nc.part").unlink(missing_ok=True)
-            db.transition(track_id, "PENDING")
+            back_to_pending(config, db, track_id)
     db.event("scheduler", "RECOVERY_COMPLETE", "interrupted states reconciled")
 
 
@@ -147,8 +215,13 @@ def eligible_clause(mode: str) -> tuple[str, tuple[Any, ...]]:
 
 
 # Scheduling order. Article mode: every row has priority 0, so this is the
-# historical shortest-lifecycle-first order. Catalogue mode: tier, then length.
+# historical shortest-lifecycle-first order.
 SCHEDULE_ORDER = "ORDER BY priority, lifecycle_hours"
+# Catalogue mode: the CDS takes the newest genesis first while the ARCO walk
+# comes forward from 1979, so the two routes meet once. Compute is first come,
+# first served, which keeps the ERA5 buffer small.
+CATALOGUE_DOWNLOAD_ORDER = "ORDER BY genesis DESC, track_id DESC"
+CATALOGUE_COMPUTE_ORDER = "ORDER BY downloaded_at, track_id"
 
 
 def write_status(config: RunConfig) -> None:
@@ -169,6 +242,10 @@ def run(config: RunConfig, mode: str) -> int:
     db = StateDB(config.db)
     db.init_keys(len(keys))
     recover(config, db)
+    if config.is_catalogue:
+        prepare_routes(config, db)
+    download_order = CATALOGUE_DOWNLOAD_ORDER if config.is_catalogue else SCHEDULE_ORDER
+    compute_order = CATALOGUE_COMPUTE_ORDER if config.is_catalogue else SCHEDULE_ORDER
     db.set_meta("last_scheduler_start", utc_now())
     db.set_meta("scheduler_mode", mode)
     config.stop_file.unlink(missing_ok=True)
@@ -205,6 +282,9 @@ def run(config: RunConfig, mode: str) -> int:
                 except Exception as exc:  # monitoring must never stop the run
                     db.event("scheduler", "STATUS_WRITE_FAILED", safe_error(exc))
 
+            if config.is_catalogue:
+                collect_ready(config, db)
+
             # Collect downloads.
             for future in list(downloads):
                 if not future.done():
@@ -220,9 +300,10 @@ def run(config: RunConfig, mode: str) -> int:
                 if rc == 0:
                     try:
                         data = config.downloads_dir / f"{track_id}_ERA5.nc"
-                        info = validate_netcdf(data, read_track_times(config.tracks_dir / f"track_{track_id}.txt"))
+                        info = validate_netcdf(data, read_track_times(config.tracks_dir / f"track_{track_id}.txt"),
+                                               config.accepted_level_sets)
                         db.transition(
-                            track_id, "DOWNLOADED", downloaded_at=utc_now(),
+                            track_id, "DOWNLOADED", downloaded_at=utc_now(), source="cds", levels=info["levels"],
                             bytes_downloaded=info["bytes"],
                             # A restart may validate an already complete ERA5
                             # file in seconds. Preserve the original transfer
@@ -283,9 +364,9 @@ def run(config: RunConfig, mode: str) -> int:
                 if rc == 0:
                     try:
                         db.transition(track_id, "VALIDATING")
-                        validate_run_output(config, track_id)
+                        info = validate_run_output(config, track_id)
                         db.transition(
-                            track_id, "COMPLETE", completed_at=utc_now(),
+                            track_id, "COMPLETE", completed_at=utc_now(), levels=info["levels"],
                             compute_seconds=time.monotonic() - started, last_error=None,
                         )
                         if config.cleanup_era5_after_complete:
@@ -310,16 +391,17 @@ def run(config: RunConfig, mode: str) -> int:
                 track_id = row["track_id"]
                 data = config.downloads_dir / f"{track_id}_ERA5.nc"
                 try:
-                    validate_netcdf(data, read_track_times(config.tracks_dir / f"track_{track_id}.txt"))
+                    validate_netcdf(data, read_track_times(config.tracks_dir / f"track_{track_id}.txt"),
+                                    config.accepted_level_sets)
                     db.transition(track_id, "DOWNLOADED")
                 except Exception:
-                    db.transition(track_id, "PENDING")
+                    back_to_pending(config, db, track_id)
 
             if not stop_requested:
                 # Feed compute independently from downloads.
                 slots = config.max_compute_workers - len(computes)
                 if slots > 0:
-                    for row in db.rows(f"{clause} AND state='DOWNLOADED' {SCHEDULE_ORDER} LIMIT ?", (*params, slots)):
+                    for row in db.rows(f"{clause} AND state='DOWNLOADED' {compute_order} LIMIT ?", (*params, slots)):
                         track_id = row["track_id"]
                         db.transition(
                             track_id, "COMPUTE_QUEUED",
@@ -328,18 +410,32 @@ def run(config: RunConfig, mode: str) -> int:
                         db.transition(track_id, "COMPUTING", started_compute_at=utc_now())
                         computes[compute_pool.submit(_run_worker, config, "compute", track_id)] = (track_id, time.monotonic())
 
-                # Backpressure caps downloaded-but-not-yet-complete inventory.
-                buffered = len(db.rows(f"{clause} AND state IN ('DOWNLOADED','COMPUTE_QUEUED','COMPUTING','VALIDATING')", params))
+                # Backpressure caps downloaded-but-not-yet-complete inventory of
+                # the CDS route; the ARCO route limits its own buffer.
+                buffered = len(db.rows(
+                    f"{clause} AND state IN ('DOWNLOADED','COMPUTE_QUEUED','COMPUTING','VALIDATING')"
+                    " AND COALESCE(source,'cds')<>'arco'", params))
                 slots = min(current_download_limit - len(downloads), config.backpressure_downloaded - buffered)
                 if slots > 0:
-                    candidates = db.rows(f"{clause} AND state='PENDING' {SCHEDULE_ORDER} LIMIT ?", (*params, slots))
+                    # In catalogue mode some PENDING rows belong to another
+                    # route, so look further than the number of free slots.
+                    reach = -1 if config.is_catalogue else slots
+                    candidates = db.conn.execute(
+                        f"SELECT * FROM cyclones WHERE {clause} AND state='PENDING' {download_order} LIMIT ?",
+                        (*params, reach)).fetchall()
+                    kept_keys = reserved_keys(config)
                     for row in candidates:
-                        busy_keys = {value[1] for value in downloads.values()}
+                        if slots <= 0:
+                            break
+                        busy_keys = {value[1] for value in downloads.values()} | kept_keys
                         chosen = choose_key(db, keys, key_cursor, busy_keys)
                         if chosen is None:
                             break
-                        key_cursor, key_id, key_value = chosen
                         track_id = row["track_id"]
+                        if config.is_catalogue and not try_claim(config, track_id, "cds"):
+                            continue
+                        slots -= 1
+                        key_cursor, key_id, key_value = chosen
                         db.transition(
                             track_id, "DOWNLOAD_QUEUED", key_id=key_id,
                             download_attempts=int(row["download_attempts"]) + 1,
