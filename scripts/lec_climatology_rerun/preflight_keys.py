@@ -8,6 +8,7 @@ import contextlib
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import cdsapi
@@ -107,13 +108,37 @@ def run(config: RunConfig) -> list[str]:
     return authorized
 
 
+SPARE_ACCOUNTS = 3
+
+
+def worker_counts(authorized: int, compute: int = 8) -> dict[str, int]:
+    """CM-06 rule: download ceiling = authorised accounts - 3 spares for
+    cooldown; initial downloads = min(16, ceiling); backpressure = 2 x ceiling."""
+    ceiling = max(1, authorized - SPARE_ACCOUNTS)
+    return {
+        "max_download_workers": ceiling,
+        "initial_download_workers": min(16, ceiling),
+        "max_compute_workers": compute,
+        "backpressure_downloaded": 2 * ceiling,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-root", type=Path, required=True)
+    parser.add_argument(
+        "--set-workers", action="store_true",
+        help="rewrite config.json worker counts from the authorised account count (CM-06 rule)",
+    )
+    parser.add_argument("--compute-workers", type=int, default=8)
     args = parser.parse_args()
     config = RunConfig.load(args.run_root)
     authorized = run(config)
     print(f"authorized keys: {len(authorized)}")
+    if args.set_workers and authorized:
+        counts = worker_counts(len(authorized), args.compute_workers)
+        replace(config, **counts).save()
+        print("worker counts: " + ", ".join(f"{key}={value}" for key, value in counts.items()))
     return 0 if authorized else 2
 
 

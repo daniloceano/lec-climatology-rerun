@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -17,18 +16,25 @@ import sys
 import time
 from pathlib import Path
 
+# One BLAS thread per process, set before numpy is imported (and inherited by
+# the toolkit). Many processes run at once and OpenBLAS would open 64 threads in
+# each, which exceeds the server's per-user task limit and crashes the import.
+for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_name, "1")
+
 # Allow running this file directly, not only as `python -m`.
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from scripts.lec_climatology_rerun.common import (
     ERA5_VARIABLES,
-    PRESSURE_LEVELS,
+    LEVEL_SETS,
     RunConfig,
+    download_area,
     read_track_times,
     safe_error,
     utc_now,
-    validate_lec_output,
     validate_netcdf,
+    validate_run_output,
 )
 
 
@@ -60,27 +66,25 @@ def classify_error(exc: Exception) -> tuple[str, bool]:
     return type(exc).__name__.upper(), False
 
 
-def download_one(config: RunConfig, track_id: str) -> int:
+def download_one(config: RunConfig, track_id: str, levels: str | None = None) -> int:
     import cdsapi
     import pandas as pd
     import xarray as xr
 
     track_path = config.tracks_dir / f"track_{track_id}.txt"
+    levels = levels or config.cds_levels
+    if levels not in config.accepted_level_sets:
+        raise ValueError(f"level set {levels} is not allowed in this run")
     output = config.downloads_dir / f"{track_id}_ERA5.nc"
     progress = config.progress_dir / f"download_{track_id}.json"
     track = pd.read_csv(track_path, sep=";", parse_dates=["time"])
     expected_times = [str(value) for value in track["time"]]
     if output.exists():
-        validate_netcdf(output, expected_times)
+        validate_netcdf(output, expected_times, config.accepted_level_sets)
         atomic_json(progress, {"status": "complete", "bytes": output.stat().st_size, "updated_at": utc_now()})
         return 0
 
-    north = min(90, math.ceil(float(track["Lat"].max()) + 15))
-    south = max(-90, math.floor(float(track["Lat"].min()) - 15))
-    west = max(-180, math.floor(float(track["Lon"].min()) - 15))
-    east = min(180, math.ceil(float(track["Lon"].max()) + 15))
-    if west >= east:
-        raise ValueError("wrapped ERA5 download domains are unsupported")
+    north, west, south, east = download_area(track["Lat"], track["Lon"])
     dates = pd.date_range(track["time"].min().date(), track["time"].max().date(), freq="D")
     daily_dir = config.downloads_dir / "daily" / track_id
     daily_dir.mkdir(parents=True, exist_ok=True)
@@ -95,7 +99,7 @@ def download_one(config: RunConfig, track_id: str) -> int:
             daily_files.append(target)
             if target.exists():
                 try:
-                    validate_netcdf(target, [str(value) for value in day_times])
+                    validate_netcdf(target, [str(value) for value in day_times], (levels,))
                     continue
                 except Exception:
                     target.unlink()
@@ -105,7 +109,7 @@ def download_one(config: RunConfig, track_id: str) -> int:
                 "product_type": "reanalysis",
                 "format": "netcdf",
                 "variable": ERA5_VARIABLES,
-                "pressure_level": PRESSURE_LEVELS,
+                "pressure_level": LEVEL_SETS[levels],
                 "year": f"{date.year:04d}",
                 "month": f"{date.month:02d}",
                 "day": f"{date.day:02d}",
@@ -117,9 +121,17 @@ def download_one(config: RunConfig, track_id: str) -> int:
                 "bytes": sum(path.stat().st_size for path in daily_files if path.exists()),
                 "updated_at": utc_now(),
             })
+            started = time.time()
             client.retrieve("reanalysis-era5-pressure-levels", request, str(part))
-            validate_netcdf(part, [str(value) for value in day_times])
+            validate_netcdf(part, [str(value) for value in day_times], (levels,))
             part.replace(target)
+            if config.is_catalogue:
+                with (config.logs_dir / "cds_requests.jsonl").open("a") as stream:
+                    stream.write(json.dumps({
+                        "track_id": track_id, "date": f"{date:%Y-%m-%d}", "levels": levels,
+                        "n_times": len(day_times), "bytes": target.stat().st_size,
+                        "seconds": round(time.time() - started, 1), "finished_at": utc_now(),
+                    }) + "\n")
 
         if not daily_files:
             raise ValueError("no ERA5 daily requests were generated")
@@ -134,7 +146,7 @@ def download_one(config: RunConfig, track_id: str) -> int:
         finally:
             for dataset in datasets:
                 dataset.close()
-        info = validate_netcdf(combined_part, expected_times)
+        info = validate_netcdf(combined_part, expected_times, (levels,))
         combined_part.replace(output)
         atomic_json(progress, {"status": "complete", **info, "updated_at": utc_now()})
         return 0
@@ -155,12 +167,7 @@ def compute_one(config: RunConfig, track_id: str) -> int:
     expected_times = read_track_times(track)
     if result.exists():
         try:
-            info = validate_lec_output(
-                result,
-                track_id,
-                expected_times,
-                config.phase_windows_dir / f"{track_id}.csv",
-            )
+            info = validate_run_output(config, track_id, result)
             atomic_json(progress, {"status": "complete", **info, "updated_at": utc_now()})
             return 0
         except Exception:
@@ -169,7 +176,7 @@ def compute_one(config: RunConfig, track_id: str) -> int:
             quarantine.parent.mkdir(parents=True, exist_ok=True)
             result.replace(quarantine)
 
-    validate_netcdf(source, expected_times)
+    validate_netcdf(source, expected_times, config.accepted_level_sets)
     toolkit = Path(config.toolkit_worktree)
     inbox = config.root / "compute_inbox" / track_id
     inbox.mkdir(parents=True, exist_ok=True)
@@ -208,24 +215,28 @@ def compute_one(config: RunConfig, track_id: str) -> int:
             "updated_at": utc_now(),
         })
         return 75
-    # The scientific target is the same population and phase aggregation used
-    # by the article. Freeze those independently archived phase windows rather
-    # than silently reclassifying lifecycles with a newer CycloPhaser release.
+    # Article mode: the scientific target is the same population and phase
+    # aggregation used by the article. Freeze those independently archived
+    # phase windows rather than silently reclassifying lifecycles with a newer
+    # CycloPhaser release. Catalogue mode: no lifecycle windows are attached;
+    # the toolkit runs without -p, so it neither calls CycloPhaser nor writes
+    # periods.csv, and the per-timestep terms are untouched by phases.
     frozen_periods = config.phase_windows_dir / f"{track_id}.csv"
-    if not frozen_periods.is_file():
+    if not config.is_catalogue and not frozen_periods.is_file():
         atomic_json(progress, {
             "status": "failed", "category": "PHASE_WINDOWS", "retryable": False,
             "error": "frozen article lifecycle windows are missing",
             "updated_at": utc_now(),
         })
         return 65
-    shutil.copyfile(frozen_periods, toolkit_result / "periods.csv")
+    if not config.is_catalogue:
+        shutil.copyfile(frozen_periods, toolkit_result / "periods.csv")
     temp_result = config.results_dir / f".{track_id}_ERA5_track.part"
     if temp_result.exists():
         shutil.rmtree(temp_result)
     toolkit_result.replace(temp_result)
     try:
-        info = validate_lec_output(temp_result, track_id, expected_times, frozen_periods)
+        info = validate_run_output(config, track_id, temp_result)
     except Exception as exc:
         quarantine = config.root / "invalid_outputs" / f"{track_id}_{int(time.time())}"
         quarantine.parent.mkdir(parents=True, exist_ok=True)
@@ -245,11 +256,12 @@ def main() -> int:
     parser.add_argument("stage", choices=["download", "compute"])
     parser.add_argument("--run-root", type=Path, required=True)
     parser.add_argument("--track-id", required=True)
+    parser.add_argument("--levels", choices=sorted(LEVEL_SETS), help="download only: override the run's CDS level set")
     args = parser.parse_args()
     config = RunConfig.load(args.run_root)
     try:
         if args.stage == "download":
-            return download_one(config, args.track_id)
+            return download_one(config, args.track_id, args.levels)
         return compute_one(config, args.track_id)
     except Exception as exc:
         progress = config.progress_dir / f"{args.stage}_{args.track_id}.json"

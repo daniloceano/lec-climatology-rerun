@@ -16,8 +16,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from scripts.lec_climatology_rerun.common import (  # noqa: E402
     RunConfig,
-    read_track_times,
-    validate_lec_output,
+    validate_run_output,
 )
 
 
@@ -25,12 +24,7 @@ def validate_one(arguments: tuple[str, str]) -> tuple[str, str | None]:
     run_root, track_id = arguments
     config = RunConfig.load(run_root)
     try:
-        validate_lec_output(
-            config.results_dir / f"{track_id}_ERA5_track",
-            track_id,
-            read_track_times(config.tracks_dir / f"track_{track_id}.txt"),
-            config.phase_windows_dir / f"{track_id}.csv",
-        )
+        validate_run_output(config, track_id)
     except Exception as exc:  # returned to the parent for a complete report
         return track_id, str(exc)
     return track_id, None
@@ -43,7 +37,18 @@ def audit(run_root: Path, workers: int = 1, quick: bool = False) -> dict:
     manifest_ids = set(manifest["track_id"])
 
     connection = sqlite3.connect(f"file:{config.db}?mode=ro", uri=True)
-    rows = list(connection.execute("SELECT track_id,state FROM cyclones"))
+    if config.is_catalogue:
+        # Reuse-check pilots are not part of the population.
+        rows = list(connection.execute("SELECT track_id,state FROM cyclones WHERE role='population'"))
+        not_scheduled = {
+            str(track_id) for track_id, state, reason in connection.execute(
+                "SELECT track_id,state,last_error FROM cyclones WHERE role='population'"
+            )
+            if state == "DEFERRED" or (state == "FAILED_FINAL" and reason == "TOO_SHORT")
+        }
+    else:
+        rows = list(connection.execute("SELECT track_id,state FROM cyclones"))
+        not_scheduled = set()
     connection.close()
     database_ids = {str(track_id) for track_id, _ in rows}
     complete_ids = sorted(str(track_id) for track_id, state in rows if state == "COMPLETE")
@@ -55,6 +60,8 @@ def audit(run_root: Path, workers: int = 1, quick: bool = False) -> dict:
         for path in config.results_dir.glob("*_ERA5_track")
         if path.is_dir()
     }
+    if config.is_catalogue:
+        result_ids = {value for value in result_ids if not value.startswith("reusecheck-")}
 
     structural = {
         "manifest_rows": len(manifest),
@@ -70,7 +77,17 @@ def audit(run_root: Path, workers: int = 1, quick: bool = False) -> dict:
         raise RuntimeError(
             f"provenance target {target} differs from manifest {len(manifest_ids)}"
         )
-    if states != {"COMPLETE": target}:
+    if config.is_catalogue:
+        expected_complete = target - len(not_scheduled)
+        if states.get("COMPLETE", 0) != expected_complete or (
+            sum(states.values()) - states.get("COMPLETE", 0) != len(not_scheduled)
+        ):
+            raise RuntimeError(
+                f"catalogue run is incomplete: {states}; expected COMPLETE={expected_complete} "
+                f"plus {len(not_scheduled)} deferred/too short"
+            )
+        structural["not_scheduled"] = len(not_scheduled)
+    elif states != {"COMPLETE": target}:
         raise RuntimeError(f"rerun is incomplete: {states}; expected COMPLETE={target}")
     if any(structural[key] for key in (
         "manifest_only_database",
