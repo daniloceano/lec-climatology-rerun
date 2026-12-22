@@ -17,7 +17,8 @@ import dataclasses
 import json
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -70,34 +71,36 @@ def compare_fields(files: list[Path], folder: Path, connections: int, max_times:
     return frame
 
 
+def compare_one(config: RunConfig, check: RunConfig, folder: Path, track_id: str) -> pd.DataFrame:
+    name = f"arcocheck-{track_id}"
+    shutil.copyfile(config.tracks_dir / f"track_{track_id}.txt", check.tracks_dir / f"track_{name}.txt")
+    target = check.downloads_dir / f"{name}_ERA5.nc"
+    if not target.exists():
+        target.hardlink_to(folder / "era5" / f"{track_id}_ERA5.nc")
+    if compute_one(check, name) != 0:
+        raise RuntimeError(f"toolkit failed for {name}; see {check.logs_dir}")
+    old = pd.read_csv(config.results_dir / f"{track_id}_ERA5_track" / f"{track_id}_ERA5_track_results.csv", index_col=0)
+    new = pd.read_csv(check.results_dir / f"{name}_ERA5_track" / f"{name}_ERA5_track_results.csv", index_col=0)
+    if not old.index.equals(new.index) or list(old.columns) != list(new.columns):
+        raise RuntimeError(f"different times or terms for {track_id}")
+    rows = []
+    for term in old.columns:
+        a, b = new[term].astype(float), old[term].astype(float)
+        scale = max(abs(b.mean()), b.std(ddof=0))
+        rows.append({"track_id": track_id, "n_times": len(b), "term": term, "cds_mean": b.mean(), "arco_mean": a.mean(),
+                     "scaled_diff_of_means": abs(a.mean() - b.mean()) / scale if scale else 0.0,
+                     "max_scaled_diff_per_time": (a - b).abs().max() / scale if scale else 0.0,
+                     "max_abs_diff": (a - b).abs().max()})
+    return pd.DataFrame(rows)
+
+
 def compare_terms(config: RunConfig, ids: list[str], folder: Path) -> pd.DataFrame:
     check = dataclasses.replace(config, run_root=str(folder / "run"))
     check.save()
 
-    def one(track_id: str) -> pd.DataFrame:
-        name = f"arcocheck-{track_id}"
-        shutil.copyfile(config.tracks_dir / f"track_{track_id}.txt", check.tracks_dir / f"track_{name}.txt")
-        target = check.downloads_dir / f"{name}_ERA5.nc"
-        if not target.exists():
-            target.hardlink_to(folder / "era5" / f"{track_id}_ERA5.nc")
-        if compute_one(check, name) != 0:
-            raise RuntimeError(f"toolkit failed for {name}; see {check.logs_dir}")
-        old = pd.read_csv(config.results_dir / f"{track_id}_ERA5_track" / f"{track_id}_ERA5_track_results.csv", index_col=0)
-        new = pd.read_csv(check.results_dir / f"{name}_ERA5_track" / f"{name}_ERA5_track_results.csv", index_col=0)
-        if not old.index.equals(new.index) or list(old.columns) != list(new.columns):
-            raise RuntimeError(f"different times or terms for {track_id}")
-        rows = []
-        for term in old.columns:
-            a, b = new[term].astype(float), old[term].astype(float)
-            scale = max(abs(b.mean()), b.std(ddof=0))
-            rows.append({"track_id": track_id, "n_times": len(b), "term": term, "cds_mean": b.mean(), "arco_mean": a.mean(),
-                         "scaled_diff_of_means": abs(a.mean() - b.mean()) / scale if scale else 0.0,
-                         "max_scaled_diff_per_time": (a - b).abs().max() / scale if scale else 0.0,
-                         "max_abs_diff": (a - b).abs().max()})
-        return pd.DataFrame(rows)
-
-    with ThreadPoolExecutor(3) as pool:
-        frame = pd.concat(list(pool.map(one, ids)))
+    # Processes, not threads: HDF5 is not thread-safe.
+    with ProcessPoolExecutor(3) as pool:
+        frame = pd.concat(list(pool.map(partial(compare_one, config, check, folder), ids)))
     frame.to_csv(folder / "terms.csv", index=False)
     worst = frame[frame["term"].isin(GATED)]["scaled_diff_of_means"].max()
     (folder / "terms.json").write_text(json.dumps(
