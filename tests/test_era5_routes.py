@@ -148,6 +148,19 @@ def test_lost_arco_file_goes_to_the_cds(tmp_path):
     db.close()
 
 
+def test_retry_failures_keeps_a_valid_file_reachable(tmp_path, monkeypatch):
+    config, db = make_run(tmp_path, [("1", "2000-01-01")])
+    common.try_claim(config, "1", "cds-test")
+    db.transition("1", "FAILED_FINAL", compute_attempts=3)
+    monkeypatch.setattr("sys.argv", ["pipeline", "retry-failures", "--run-root", str(tmp_path)])
+    assert pipeline.main() == 0
+    row = db.rows()[0]
+    assert (row["state"], row["compute_attempts"]) == ("FAILED_RETRYABLE", 0)  # not a PENDING row nobody may take
+    pipeline.back_to_pending(config, db, "1")
+    assert common.claim_owner(config, "1") is None
+    db.close()
+
+
 def test_projected_end_when_routes_meet():
     from datetime import datetime
 

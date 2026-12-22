@@ -98,10 +98,11 @@ def read_progress(config: RunConfig, stage: str, track_id: str) -> dict[str, Any
 def back_to_pending(config: RunConfig, db: StateDB, track_id: str) -> None:
     """Queue a cyclone whose ERA5 file is gone or invalid.
 
-    The ARCO walk only goes forward, so a file it already delivered cannot be
-    asked from it again: its claim is released and the CDS route takes over.
+    The ARCO walk only goes forward (and the queue test runs once), so a file
+    they already delivered cannot be asked from them again: the claim is
+    released and the CDS route takes over.
     """
-    if claim_owner(config, track_id) == "arco":
+    if claim_owner(config, track_id) in ("arco", "cds-test"):
         release_claim(config, track_id)
     db.transition(track_id, "PENDING")
 
@@ -495,7 +496,13 @@ def main() -> int:
         db = StateDB(config.db)
         # TOO_SHORT tracks (catalogue mode) cannot be computed; never requeue them.
         for row in db.rows("state IN ('FAILED_RETRYABLE','FAILED_FINAL') AND COALESCE(last_error,'')<>'TOO_SHORT'"):
-            db.transition(row["track_id"], "PENDING", error="manually requeued", next_retry_at=0)
+            if config.is_catalogue:
+                # The scheduler then reuses a valid ERA5 file, or releases the
+                # claim of the other route and downloads again.
+                db.transition(row["track_id"], "FAILED_RETRYABLE", error="manually requeued", next_retry_at=0,
+                              compute_attempts=0, download_attempts=0)
+            else:
+                db.transition(row["track_id"], "PENDING", error="manually requeued", next_retry_at=0)
         db.close()
         print("failures requeued")
         return 0
