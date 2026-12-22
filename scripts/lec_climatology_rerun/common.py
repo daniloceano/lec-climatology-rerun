@@ -38,6 +38,13 @@ PRESSURE_LEVELS = [
     "825", "850", "875", "900", "925", "950", "975", "1000",
 ]
 ANALYSIS_LEVELS = PRESSURE_LEVELS[5:]  # toolkit drops levels above 10 hPa
+# The 13 levels of the toolkit's level test (CM-06 mandate 02, step 1b).
+PRESSURE_LEVELS_13 = [
+    "50", "100", "150", "200", "250", "300", "400",
+    "500", "600", "700", "850", "925", "1000",
+]
+LEVEL_SETS = {"37": PRESSURE_LEVELS, "13": PRESSURE_LEVELS_13}
+ANALYSIS_LEVEL_SETS = {"37": ANALYSIS_LEVELS, "13": PRESSURE_LEVELS_13}
 ERA5_VARIABLES = [
     "u_component_of_wind",
     "v_component_of_wind",
@@ -121,6 +128,31 @@ class RunConfig:
     # per-timestep LEC only, no lifecycle windows (aggregation is downstream).
     mode: str = "article"
     status_interval_seconds: int = 1800
+    # Level set requested by the CDS route: "37" (default) or "13". Only a
+    # catalogue run may use "13"; the set is recorded per cyclone.
+    cds_levels: str = "37"
+
+    def __post_init__(self) -> None:
+        if self.cds_levels not in LEVEL_SETS:
+            raise ValueError(f"unknown CDS level set: {self.cds_levels}")
+        if self.cds_levels != "37" and self.mode != "catalogue":
+            raise ValueError("article mode always uses the 37 levels")
+
+    @property
+    def accepted_level_sets(self) -> tuple[str, ...]:
+        return ("37", "13") if self.is_catalogue else ("37",)
+
+    @property
+    def claims_dir(self) -> Path:
+        return self.root / "claims"
+
+    @property
+    def ready_dir(self) -> Path:
+        return self.root / "ready"
+
+    @property
+    def reserved_keys_file(self) -> Path:
+        return self.root / "reserved_keys.json"
 
     @property
     def is_catalogue(self) -> bool:
@@ -260,6 +292,9 @@ class StateDB:
             ("priority", "INTEGER NOT NULL DEFAULT 0"),
             ("role", "TEXT NOT NULL DEFAULT 'population'"),
             ("reused_from", "TEXT"),
+            ("genesis", "TEXT"),
+            ("source", "TEXT"),
+            ("levels", "TEXT"),
         ):
             if name not in existing:
                 self.conn.execute(f"ALTER TABLE cyclones ADD COLUMN {name} {ddl}")
@@ -395,7 +430,67 @@ def isolated_cds_home(config: RunConfig, key_value: str, key_id: str):
             home.rmdir()
 
 
-def validate_netcdf(path: Path, expected_times: list[str] | None = None) -> dict[str, Any]:
+def download_area(lats, lons) -> tuple[int, int, int, int]:
+    """Whole-degree N, W, S, E envelope of a track plus 15 degrees.
+
+    The single definition used by every ERA5 route, so that the files differ in
+    origin only.
+    """
+    import math
+
+    north = min(90, math.ceil(float(lats.max()) + 15))
+    south = max(-90, math.floor(float(lats.min()) - 15))
+    west = max(-180, math.floor(float(lons.min()) - 15))
+    east = min(180, math.ceil(float(lons.max()) + 15))
+    if west >= east:
+        raise ValueError("wrapped ERA5 download domains are unsupported")
+    return north, west, south, east
+
+
+# --- route ownership ---------------------------------------------------------
+# A cyclone belongs to the route that first creates claims/<id>. Creation is
+# atomic (O_EXCL), so two routes can never fetch the same cyclone.
+
+def try_claim(config: RunConfig, track_id: str, owner: str) -> bool:
+    """Claim a cyclone for ``owner``; True if it is (or already was) ours."""
+    config.claims_dir.mkdir(exist_ok=True)
+    path = config.claims_dir / track_id
+    # Write first, link second: the claim appears with its content, never empty.
+    temp = config.claims_dir / f".{track_id}.{owner}.{os.getpid()}"
+    temp.write_text(owner)
+    try:
+        os.link(temp, path)
+        return True
+    except FileExistsError:
+        return claim_owner(config, track_id) == owner
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def claim_owner(config: RunConfig, track_id: str) -> str | None:
+    try:
+        return (config.claims_dir / track_id).read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def release_claim(config: RunConfig, track_id: str) -> None:
+    (config.claims_dir / track_id).unlink(missing_ok=True)
+
+
+def write_ready(config: RunConfig, track_id: str, payload: dict[str, Any]) -> None:
+    """Hand a finished ERA5 file to the scheduler, the only database writer."""
+    config.ready_dir.mkdir(exist_ok=True)
+    temp = config.ready_dir / f".{track_id}.part"
+    temp.write_text(json.dumps(payload, sort_keys=True) + "\n")
+    temp.replace(config.ready_dir / f"{track_id}.json")
+
+
+def validate_netcdf(
+    path: Path,
+    expected_times: list[str] | None = None,
+    level_sets: tuple[str, ...] = ("37",),
+) -> dict[str, Any]:
     import pandas as pd
     import xarray as xr
 
@@ -411,7 +506,13 @@ def validate_netcdf(path: Path, expected_times: list[str] | None = None) -> dict
             raise ValueError("missing time or pressure coordinate")
         times = pd.DatetimeIndex(ds[time_name].values)
         levels = {str(int(float(v))) for v in ds[level_name].values}
-        if not set(PRESSURE_LEVELS).issubset(levels):
+        if "37" in level_sets and set(PRESSURE_LEVELS).issubset(levels):
+            level_set = "37"
+        else:
+            level_set = next(
+                (name for name in level_sets if name != "37" and levels == set(LEVEL_SETS[name])), None
+            )
+        if level_set is None:
             raise ValueError("pressure-level set is incomplete")
         if expected_times:
             wanted = pd.DatetimeIndex(pd.to_datetime(expected_times))
@@ -428,6 +529,7 @@ def validate_netcdf(path: Path, expected_times: list[str] | None = None) -> dict
             "bytes": path.stat().st_size,
             "n_times": len(times),
             "n_levels": len(levels),
+            "levels": level_set,
             "start": str(times.min()),
             "end": str(times.max()),
         }
@@ -451,6 +553,7 @@ def validate_lec_output(
     expected_times: list[str],
     expected_periods: Path | None = None,
     require_periods: bool = True,
+    level_sets: tuple[str, ...] = ("37",),
 ) -> dict[str, Any]:
     """Validate one toolkit result directory.
 
@@ -495,6 +598,7 @@ def validate_lec_output(
     if require_periods:
         _validate_periods(periods, expected, expected_periods)
     vertical_shapes: dict[str, tuple[int, int]] = {}
+    result_levels: set[str] = set()
     for stem in sorted(REQUIRED_VERTICAL_TERMS):
         path = _find_vertical_file(vertical, stem)
         if path is None or path.stat().st_size == 0:
@@ -506,9 +610,13 @@ def validate_lec_output(
         if data.index.isna().any() or not pd.DatetimeIndex(data.index).equals(expected):
             raise ValueError(f"timestamp mismatch in vertical output for {stem}")
         observed_levels = {int(float(column)) for column in data.columns}
-        expected_levels = {int(level) * 100 for level in ANALYSIS_LEVELS}
-        if observed_levels != expected_levels:
+        level_set = next(
+            (name for name in level_sets
+             if observed_levels == {int(level) * 100 for level in ANALYSIS_LEVEL_SETS[name]}), None
+        )
+        if level_set is None or (result_levels and level_set not in result_levels):
             raise ValueError(f"pressure-level mismatch in vertical output for {stem}")
+        result_levels.add(level_set)
         values = data.apply(pd.to_numeric, errors="coerce").to_numpy()
         if not np.isfinite(values).all():
             raise ValueError(f"NaN or infinite values in vertical output for {stem}")
@@ -523,6 +631,7 @@ def validate_lec_output(
         "rows": len(frame),
         "columns": len(frame.columns),
         "vertical_shapes": vertical_shapes,
+        "levels": next(iter(result_levels)),
         "bytes": sum(p.stat().st_size for p in result_dir.rglob("*") if p.is_file()),
     }
 
@@ -559,7 +668,8 @@ def validate_run_output(config: RunConfig, track_id: str, result_dir: Path | Non
     result_dir = result_dir or config.results_dir / f"{track_id}_ERA5_track"
     times = read_track_times(config.tracks_dir / f"track_{track_id}.txt")
     if config.is_catalogue:
-        return validate_lec_output(result_dir, track_id, times, None, require_periods=False)
+        return validate_lec_output(result_dir, track_id, times, None, require_periods=False,
+                                   level_sets=config.accepted_level_sets)
     return validate_lec_output(result_dir, track_id, times, config.phase_windows_dir / f"{track_id}.csv")
 
 
