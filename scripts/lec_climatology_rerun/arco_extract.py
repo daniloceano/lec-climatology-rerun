@@ -533,10 +533,7 @@ def run(config: RunConfig, connections: int, ahead: int, limit_times: int | None
                     print(utc_now(), "PACK_FAILED", cyclone.track_id, safe_error(exc), flush=True)
                     continue
                 counters["cyclones"] += 1
-                write_ready(config, cyclone.track_id, {
-                    "source": OWNER, "levels": "37", "bytes": info["bytes"], "n_times": info["n_times"],
-                    "store": STORE, "first_time": str(cyclone.times[0]), "last_time": str(cyclone.times[-1]),
-                    "chunks": "arco/times.jsonl", "ready_at": utc_now()})
+                write_ready(config, cyclone.track_id, ready_note(cyclone, info, "arco/times.jsonl"))
 
     def commit(next_time: pd.Timestamp) -> None:
         for path in dirty:
@@ -596,25 +593,52 @@ def run(config: RunConfig, connections: int, ahead: int, limit_times: int | None
         packer.shutdown()
 
 
-def extract(tracks_dir: Path, ids: list[str], output: Path, connections: int, ahead: int) -> int:
-    """Write the files of a few cyclones; no claims, no hand-over."""
+def ready_note(cyclone: Cyclone, info: dict, chunks: str) -> dict:
+    return {"source": OWNER, "levels": "37", "bytes": info["bytes"], "n_times": info["n_times"],
+            "store": STORE, "first_time": str(cyclone.times[0]), "last_time": str(cyclone.times[-1]),
+            "chunks": chunks, "ready_at": utc_now()}
+
+
+def extract(config: RunConfig, ids: list[str], output: Path, connections: int, ahead: int,
+            hand_over: bool = False) -> int:
+    """Write the files of a few cyclones.
+
+    With ``hand_over`` they are claimed first and given to the scheduler, as
+    in ``run``; otherwise the run does not see them.
+    """
     output.mkdir(parents=True, exist_ok=True)
-    cyclones = [load_cyclone(tracks_dir, track_id) for track_id in ids]
+    if hand_over:
+        taken = [t for t in ids if not try_claim(config, t, OWNER)]
+        if taken:
+            raise RuntimeError(f"claimed by another route: {taken}")
+    cyclones = [load_cyclone(config.tracks_dir, track_id) for track_id in ids]
     steps = plan_steps(cyclones)
     store = Store()
     check_layout(store, [steps[0].when, steps[-1].when])
     began, count = time.time(), [0]
 
+    log = config.root / "arco" / "times_extract.jsonl"
+    log.parent.mkdir(exist_ok=True)
+
     def on_step(read, members):
         count[0] += 1
+        with log.open("a") as stream:
+            stream.write(json.dumps({"time": str(read.when), "read_at": utc_now(), "etags": read.etags,
+                                     "bytes": read.nbytes, "rows": [read.row0, read.row1],
+                                     "ids": [c.track_id for c, _ in members]}) + "\n")
         if count[0] % 10 == 0:
             elapsed = time.time() - began
             print(f"{count[0]}/{len(steps)} times, {elapsed / count[0]:.2f} s/time, "
                   f"{store.bytes_read / elapsed / 1e6:.1f} MB/s, {read.nbytes / 1e6:.0f} MB, "
                   f"rows {read.row1 - read.row0}", flush=True)
 
-    walk = Walk(store, output, connections, ahead, lambda c: True, lambda c: print(
-        c.track_id, finish_file(str(walk.partial(c.track_id)), c, str(output / f"{c.track_id}_ERA5.nc")), flush=True))
+    def finished(cyclone: Cyclone) -> None:
+        info = finish_file(str(walk.partial(cyclone.track_id)), cyclone, str(output / f"{cyclone.track_id}_ERA5.nc"))
+        if hand_over:
+            write_ready(config, cyclone.track_id, ready_note(cyclone, info, "arco/times_extract.jsonl"))
+        print(cyclone.track_id, info, flush=True)
+
+    walk = Walk(store, output / "arco_partial_extract", connections, ahead, lambda c: True, finished)
     try:
         walk.run(steps, on_step)
     finally:
@@ -631,6 +655,7 @@ def main() -> int:
     parser.add_argument("--limit-times", type=int)
     parser.add_argument("--ids", nargs="+")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--hand-over", action="store_true", help="extract: claim the cyclones and give them to the run")
     args = parser.parse_args()
     config = RunConfig.load(args.run_root)
     if args.command == "layout":
@@ -640,7 +665,10 @@ def main() -> int:
         (config.root / "arco" / "STOP").write_text(utc_now() + "\n")
         return 0
     if args.command == "extract":
-        return extract(config.tracks_dir, args.ids, args.output, args.connections, args.ahead)
+        if args.hand_over == (args.output is not None):
+            parser.error("extract needs either --output or --hand-over")
+        return extract(config, args.ids, args.output or config.downloads_dir, args.connections, args.ahead,
+                       args.hand_over)
     return run(config, args.connections, args.ahead, args.limit_times)
 
 

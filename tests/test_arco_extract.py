@@ -128,6 +128,18 @@ def test_resume_after_partial_walk(config):
     assert arco.run(config, 8, 2) == 0  # nothing left
 
 
+def test_extract_with_and_without_hand_over(config, tmp_path):
+    arco.extract(config, ["19790001"], tmp_path / "check", 8, 2)
+    check_file(config, "19790001", tmp_path / "check" / "19790001_ERA5.nc")
+    assert not config.ready_dir.exists() and common.claim_owner(config, "19790001") is None
+    arco.extract(config, ["19790001"], config.downloads_dir, 8, 2, hand_over=True)
+    check_file(config, "19790001")
+    assert json.loads((config.ready_dir / "19790001.json").read_text())["source"] == "arco"
+    common.try_claim(config, "19790003", "cds")
+    with pytest.raises(RuntimeError, match="another route"):
+        arco.extract(config, ["19790003"], config.downloads_dir, 8, 2, hand_over=True)
+
+
 def test_chunk_with_unordered_blocks_is_read_whole(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
